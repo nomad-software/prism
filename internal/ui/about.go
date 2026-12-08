@@ -105,7 +105,11 @@ func newAboutDialog(parent qtwidgets.QWidgetLike) *aboutDialog {
 	d.SetMinimumWidth(aboutWidth)
 
 	ic := qtwidgets.NewQLabel(nil)
-	ic.SetPixmap(appIcon().Pixmap(qtcore.QSize{Width: aboutIconSize, Height: aboutIconSize}))
+	icon := appIcon()
+	pixmap := icon.Pixmap(qtcore.QSize{Width: aboutIconSize, Height: aboutIconSize})
+	ic.SetPixmap(pixmap)
+	pixmap.Delete()
+	icon.Delete()
 	ic.SetAlignment(qtcore.AlignTop)
 
 	title, version := newAboutTitle()

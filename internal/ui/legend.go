@@ -93,19 +93,49 @@ func (l *legend) ResizeEvent(e *qtgui.QResizeEvent) {
 	l.fit()
 }
 
+// ChangeEvent clears cached label widths when the font or style changes.
+func (l *legend) ChangeEvent(e *qtcore.QEvent) {
+	l.Super().ChangeEvent(e)
+	switch e.Type() {
+	case qtcore.QEventFontChange, qtcore.QEventApplicationFontChange, qtcore.QEventStyleChange:
+		l.labelWidth, l.valueWidth = 0, 0
+		l.fit()
+	}
+}
+
 // show has the legend show the entries.
 func (l *legend) show(entries []entry) {
+	sameDisplay := len(entries) == len(l.entries)
+	sameLabels := sameDisplay
+	for i := range entries {
+		if !sameLabels {
+			break
+		}
+		if entries[i].label != l.entries[i].label {
+			sameLabels = false
+			sameDisplay = false
+		} else if sameDisplay && (entries[i].value != l.entries[i].value || entries[i].colour != l.entries[i].colour) {
+			sameDisplay = false
+		}
+	}
 	l.entries = entries
+	if sameDisplay {
+		return
+	}
 	fm := l.FontMetrics()
 	defer fm.Delete()
 	// The names change only when an adapter is hidden, shown or renamed, so
 	// their column fits those shown now, leaving no gap after the longest.
-	l.labelWidth = 0
+	if !sameLabels || l.labelWidth == 0 {
+		l.labelWidth = 0
+		for _, e := range entries {
+			l.labelWidth = max(l.labelWidth, fm.HorizontalAdvance(e.label))
+		}
+	}
 	for _, e := range entries {
-		l.labelWidth = max(l.labelWidth, fm.HorizontalAdvance(e.label))
 		l.valueWidth = max(l.valueWidth, fm.HorizontalAdvance(e.value))
 	}
-	l.fit()
+	l.fitWith(fm.Height())
 	l.Update()
 }
 
@@ -125,20 +155,29 @@ func (l *legend) grid() chart.Grid {
 	return chart.Layout(len(l.entries), float64(l.entryWidth()), columnGap, float64(l.Width()))
 }
 
-// height returns how tall the legend is at its width.
-func (l *legend) height() int {
+// heightWith returns how tall the legend is at its width for the line height.
+func (l *legend) heightWith(lineHeight int) int {
 	g := l.grid()
 	if g.Rows == 0 {
 		return 0
 	}
-	fm := l.FontMetrics()
-	defer fm.Delete()
-	return g.Rows*entryHeight(fm.Height()) + (g.Rows-1)*rowGap
+	return g.Rows*entryHeight(lineHeight) + (g.Rows-1)*rowGap
 }
 
 // fit makes the legend as tall as its rows are at its width.
 func (l *legend) fit() {
-	if h := l.height(); h != l.Height() || l.MinimumHeight() != h {
+	if len(l.entries) == 0 {
+		l.fitWith(0)
+		return
+	}
+	fm := l.FontMetrics()
+	defer fm.Delete()
+	l.fitWith(fm.Height())
+}
+
+// fitWith makes the legend as tall as its rows are for the line height.
+func (l *legend) fitWith(lineHeight int) {
+	if h := l.heightWith(lineHeight); h != l.Height() || l.MinimumHeight() != h {
 		l.SetFixedHeight(h)
 	}
 }

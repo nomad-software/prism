@@ -206,11 +206,15 @@ func TestStart(t *testing.T) {
 	qutetest.Run(t, func() {
 		tw.Start()
 		defer func() {
-			for _, timer := range []*qtcore.QTimer{tw.cpu.timer, tw.memory.timer, tw.network.timer, tw.processes.timer} {
+			for _, timer := range []*qtcore.QTimer{tw.cpu.timer, tw.memory.timer, tw.network.timer} {
 				if !timer.IsActive() {
 					t.Error("a timer is not running after Start")
 				}
 				timer.Stop()
+			}
+			// Processes are not polled while the Resources tab is shown.
+			if tw.processes.timer.IsActive() {
+				t.Error("processes timer is running on the Resources tab")
 			}
 			// As often as the lines move by a pixel.
 			if !tw.frames.IsActive() || tw.frames.Interval() != tw.frameInterval() {
@@ -1448,17 +1452,89 @@ func TestCloseStopsTimers(t *testing.T) {
 	tw := newTestWindow(t, nil)
 	qutetest.Run(t, func() {
 		tw.Start()
-		timers := []*qtcore.QTimer{tw.cpu.timer, tw.memory.timer, tw.network.timer, tw.processes.timer, tw.frames}
-		for _, timer := range timers {
+		for _, timer := range []*qtcore.QTimer{tw.cpu.timer, tw.memory.timer, tw.network.timer, tw.frames} {
 			if !timer.IsActive() {
 				t.Fatal("a timer was not started")
 			}
 		}
+		if tw.processes.timer.IsActive() {
+			t.Fatal("processes timer was started while on the Resources tab")
+		}
+		tw.tabs.SetCurrentIndex(tabProcesses)
+		if !tw.processes.timer.IsActive() {
+			t.Fatal("processes timer did not start on the Processes tab")
+		}
+		if tw.frames.IsActive() {
+			t.Fatal("frames timer did not stop on the Processes tab")
+		}
 		tw.Close()
-		for _, timer := range timers {
+		for _, timer := range []*qtcore.QTimer{tw.cpu.timer, tw.memory.timer, tw.network.timer, tw.processes.timer, tw.frames} {
 			if timer.IsActive() {
 				t.Error("a timer runs after the window closed")
 			}
+		}
+	})
+}
+
+// TestVisibilityTimers checks that graph animation and process polling run
+// only when their tab is visible and the window is not minimized, and that
+// readings taken while hidden are shown as soon as their tab returns.
+func TestVisibilityTimers(t *testing.T) {
+	tw := newTestWindow(t, showAll)
+	tw.source.set(func(f *fakeSource) {
+		f.cpu = stats.CPU{All: stats.CPUTimes{Busy: 1, Idle: 1}, Cores: []stats.CPUTimes{{Busy: 1, Idle: 1}}}
+		f.memory = stats.Memory{Total: 100, Used: 20}
+		f.network = map[string]stats.NetCounters{"eth0": {}}
+		f.procs = []stats.Process{{PID: 1, Name: "init"}}
+	})
+	qutetest.Run(t, func() {
+		tw.Start()
+		defer func() {
+			for _, timer := range []*qtcore.QTimer{tw.cpu.timer, tw.memory.timer, tw.network.timer, tw.processes.timer, tw.frames} {
+				timer.Stop()
+			}
+		}()
+		// On Resources: frames run, processes do not.
+		if !tw.frames.IsActive() || tw.processes.timer.IsActive() {
+			t.Fatalf("Resources tab: frames=%v processes=%v", tw.frames.IsActive(), tw.processes.timer.IsActive())
+		}
+		// Switching to Processes stops frames and starts polling processes.
+		tw.tabs.SetCurrentIndex(tabProcesses)
+		if tw.frames.IsActive() || !tw.processes.timer.IsActive() {
+			t.Fatalf("Processes tab: frames=%v processes=%v", tw.frames.IsActive(), tw.processes.timer.IsActive())
+		}
+		// Readings while on Processes keep recording history, but defer
+		// updating the graphs and legends until Resources returns.
+		tw.advance(time.Second)
+		tw.source.set(func(f *fakeSource) {
+			f.memory = stats.Memory{Total: 100, Used: 80}
+		})
+		tw.sampleMemory()
+		if len(tw.memory.memory.Points()) != 3 {
+			t.Fatalf("memory history not recorded while hidden: %d points", len(tw.memory.memory.Points()))
+		}
+		if got := tw.memory.legend.entries[0].value; got != "20 B (20.0%)" {
+			t.Errorf("legend updated while hidden: %q", got)
+		}
+		// Switching back to Resources flushes the deferred reading and
+		// resumes animation while stopping process polling.
+		tw.tabs.SetCurrentIndex(tabResources)
+		if !tw.frames.IsActive() || tw.processes.timer.IsActive() {
+			t.Fatalf("back on Resources: frames=%v processes=%v", tw.frames.IsActive(), tw.processes.timer.IsActive())
+		}
+		if got := tw.memory.legend.entries[0].value; got != "80 B (80.0%)" {
+			t.Errorf("legend not flushed when Resources returned: %q", got)
+		}
+		// Minimizing stops frames; restoring resumes them.
+		tw.SetWindowState(tw.WindowState() | qtcore.WindowMinimized)
+		qute.ProcessEvents()
+		if tw.frames.IsActive() {
+			t.Error("frames still running while minimized")
+		}
+		tw.SetWindowState(tw.WindowState() &^ qtcore.WindowMinimized)
+		qute.ProcessEvents()
+		if !tw.frames.IsActive() {
+			t.Error("frames did not resume after restore")
 		}
 	})
 }

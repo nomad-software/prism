@@ -95,9 +95,37 @@ func DefaultColours() Colours {
 	}
 }
 
+// variantCache memoizes generated variants of a base palette on demand so
+// repeated lookups never redo HSV and WCAG contrast calculations.
+type variantCache struct {
+	mu      sync.Mutex
+	palette []string
+	colours []string
+}
+
+// at returns the colour at index i, reading the base palette without locking
+// and caching variants beyond it.
+func (v *variantCache) at(i int) string {
+	if i < len(v.palette) {
+		return v.palette[i]
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	idx := i - len(v.palette)
+	for len(v.colours) <= idx {
+		v.colours = append(v.colours, variant(v.palette, len(v.palette)+len(v.colours)))
+	}
+	return v.colours[idx]
+}
+
+var (
+	coreVariantCache    = variantCache{palette: coreColours}
+	adapterVariantCache = variantCache{palette: adapterColours}
+)
+
 // DefaultCore returns the default colour of the processor at the index.
 func DefaultCore(i int) string {
-	return variant(coreColours, i)
+	return coreVariantCache.at(i)
 }
 
 // Core returns the colour of the processor at the index.
@@ -157,23 +185,9 @@ func (c Colours) UnusedAdapter(taken []string) string {
 // either way, which is 36 hues of each.
 var adapterVariants = 36 * len(adapterColours)
 
-// variantsMade are the colours adapters are given, in order, as far as they
-// have been worked out, which is done once: an adapter is given the first
-// that is not used, and working them all out again for each of many
-// adapters is slow.
-var variantsMade struct {
-	sync.Mutex
-	colours []string
-}
-
 // adapterVariant returns the colour adapters are given at the index.
 func adapterVariant(i int) string {
-	variantsMade.Lock()
-	defer variantsMade.Unlock()
-	for len(variantsMade.colours) <= i {
-		variantsMade.colours = append(variantsMade.colours, variant(adapterColours, len(variantsMade.colours)))
-	}
-	return variantsMade.colours[i]
+	return adapterVariantCache.at(i)
 }
 
 // normalise puts a default in place of each colour that is unusable. An

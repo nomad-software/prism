@@ -115,6 +115,20 @@ func BenchmarkReading(b *testing.B) {
 	})
 }
 
+// BenchmarkReadingHidden times a reading of the processors, memory and network
+// while the Resources tab is hidden, as when the Processes tab is shown.
+func BenchmarkReadingHidden(b *testing.B) {
+	tw, r := newBenchWindow(b)
+	qutetest.Run(b, func() {
+		tw.tabs.SetCurrentIndex(tabProcesses)
+		for b.Loop() {
+			tw.advance(time.Second)
+			tw.source.set(r.next)
+			tw.sample()
+		}
+	})
+}
+
 // BenchmarkWindow times drawing the whole window, its graphs drawn from
 // their caches.
 func BenchmarkWindow(b *testing.B) {
@@ -196,3 +210,31 @@ func benchmarkProcessesMoving(b *testing.B, view string) {
 
 func BenchmarkProcessListMoving(b *testing.B) { benchmarkProcessesMoving(b, settings.ViewList) }
 func BenchmarkProcessTreeMoving(b *testing.B) { benchmarkProcessesMoving(b, settings.ViewTree) }
+
+// BenchmarkProcessListActive times a refresh of 600 processes where only a
+// score are busy and changing order while the rest sit idle, as on a desktop
+// sorted by CPU.
+func BenchmarkProcessListActive(b *testing.B) {
+	tw := newTestWindow(b, func(s *settings.Settings) {
+		s.ProcessFilter = settings.ProcessesAll
+		s.ProcessView = settings.ViewList
+	})
+	step := 0
+	const active = 20
+	spent := make([]time.Duration, active)
+	qutetest.Run(b, func() {
+		tw.tabs.SetCurrentIndex(tabProcesses)
+		for b.Loop() {
+			step++
+			list := benchProcesses(0)
+			for i := range active {
+				spent[i] += time.Duration((i*7919+step*104729)%97+1) * time.Millisecond
+				list[i].CPU = spent[i]
+			}
+			tw.source.set(func(f *fakeSource) { f.procs = list })
+			tw.advance(2 * time.Second)
+			tw.sampleProcesses()
+			tw.processes.tree.Viewport().Repaint()
+		}
+	})
+}

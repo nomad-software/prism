@@ -24,9 +24,9 @@ It is written in Go with Qt 6, through the
 - **It is light.** One program, one window, and one copy running at a time;
   each statistic is read at an interval of its own, from a tenth of a second
   to an hour, so it costs as little as wanted, and away from the window, so
-  that a slow reading never keeps it from answering; and the graphs are drawn only
-  as often as their lines move by a pixel, and not at all while they are
-  out of sight.
+  that a slow reading never keeps it from answering; the graphs are drawn only
+  as often as their lines move by a pixel, and neither graph animation nor
+  process polling runs while out of sight.
 - **It looks right on the desktop.** A native Qt program that follows the
   desktop's light or dark theme, or one of its own, with colours that read
   well on either, every one of which can be chosen. It remembers its size,
@@ -113,13 +113,13 @@ only what is new of them, unless the scale, size or colours change.
 
 ### Where the statistics come from
 
-`/proc/stat`, `/proc/meminfo`, `/sys/class/net/*/statistics/{rx,tx}_bytes`
-(and where each `/sys/class/net/*` links to, which says whether the system
-made the adapter up),
-and for each process `/proc/<pid>/stat` and `/proc/<pid>/statm`, the owner
-of its folder `/proc/<pid>` (the user it runs as, by which it is a person's
-or the system's), and `/proc/<pid>/cmdline` for the full name of one whose
-name the kernel cuts short at 15 characters, and nothing else.
+`/proc/stat`, `/proc/meminfo`, `/proc/net/dev` (with `/sys/class/net/*` links
+saying whether the system made the adapter up, falling back to
+`/sys/class/net/*/statistics/{rx,tx}_bytes` if needed),
+and for each process `/proc/<pid>/stat` (whose fields include resident memory
+and whose inode owner is the user it runs as, by which it is a person's
+or the system's), and `/proc/<pid>/cmdline` for the full name of a non-kernel
+process whose name the kernel cuts short at 15 characters, and nothing else.
 
 ## Settings
 
@@ -247,7 +247,7 @@ minutes. Later builds use the Go build cache and take a few seconds.
 make build      # builds ./prism
 make run        # builds and runs it
 make test       # runs the tests
-make bench      # times drawing the graphs and refreshing the processes
+make bench      # times reading statistics, drawing graphs and refreshing processes
 make vet        # runs go vet
 make icons      # draws the icon from packaging/prism.svg (needs rsvg-convert)
 make screenshot # draws docs/screenshot.png
@@ -260,13 +260,14 @@ compiles in a folder of its own in the temporary folder, and the AppImage is
 put together in `$TMPDIR/prism-build` (or `/tmp/prism-build`). Both results
 are ignored by git.
 
-`make bench` runs the benchmarks in `internal/ui/bench_test.go`: a frame of
-the graphs between readings, a reading of every statistic with the graphs
-and legends drawn, a refresh of 600 processes as a list and as a tree, in
-the same order and in another, and the
-whole window drawn, each with a window of 16 processors and 4 adapters.
-`go test -run '^$' -bench . ./internal/stats/` times a reading of the
-processes of the system it is run on.
+`make bench` runs every benchmark in the repository (`./...`): reading `/proc`
+and `/sys` (`internal/stats`), looking up processor colours
+(`internal/settings`), and the UI benchmarks in `internal/ui/bench_test.go`
+(a frame of the graphs between readings, a reading of every statistic while
+shown and while hidden, a refresh of 600 processes as a list and as a tree—in
+the same order, with a score of active processes moving, and with every
+process moving—and the whole window drawn, each with a window of 16 processors
+and 4 adapters).
 
 The about box shows the git tag the build's commit is, or the last tag before
 it, which `make build` and `make appimage` give it (`git describe --tags

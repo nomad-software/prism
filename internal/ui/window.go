@@ -49,6 +49,8 @@ type Window struct {
 		// legend is for a line for each processor, and total for one of
 		// all of them; only that of the mode the settings choose is shown.
 		legend, total *legend
+		// shownMode is the CPU mode whose legend is currently visible.
+		shownMode string
 		// measured says whether the use of the processors is known, which
 		// it is from the second reading.
 		measured bool
@@ -74,9 +76,9 @@ type Window struct {
 	// frames draws the graphs again between readings, as often as their
 	// lines move along by a pixel, so that they move smoothly.
 	frames *qtcore.QTimer
-	// closed says that the window has been closed, after which a reading
-	// that was still being made is dropped.
-	closed bool
+	// started says that Start has run, and closed that the window has been
+	// closed, after which a reading that was still being made is dropped.
+	started, closed bool
 }
 
 // section is the part of the window of one statistic: its heading, where
@@ -87,8 +89,28 @@ type section struct {
 	errors *qtwidgets.QLabel
 	timer  *qtcore.QTimer
 	// reading says that it is being read, by background, until which it is
-	// not read again.
-	reading bool
+	// not read again. dirty says that a reading arrived while its tab was
+	// hidden or the window was minimized, and has not been shown yet.
+	reading, dirty bool
+}
+
+// update runs show if visible, or marks the section dirty to show when it
+// becomes visible again.
+func (s *section) update(visible bool, show func()) {
+	if visible {
+		s.dirty = false
+		show()
+	} else {
+		s.dirty = true
+	}
+}
+
+// flush runs show if the section has a deferred update waiting.
+func (s *section) flush(show func()) {
+	if s.dirty {
+		s.dirty = false
+		show()
+	}
 }
 
 // background reads a statistic of the section away from the GUI thread, and
@@ -150,6 +172,7 @@ func NewWindow(path string, source stats.Source) *Window {
 	w.SetWindowIcon(icon)
 	// Dialogs take their icon from the application.
 	qtgui.QGuiApplicationSetWindowIcon(icon)
+	icon.Delete()
 	w.Resize(w.config.Width, w.config.Height)
 	w.makeMenus()
 
@@ -193,7 +216,7 @@ func NewWindow(path string, source stats.Source) *Window {
 
 // CloseEvent saves the settings, with the size of the window, as it closes.
 func (w *Window) CloseEvent(event *qtgui.QCloseEvent) {
-	w.closed = true
+	w.started, w.closed = false, true
 	// Nothing more is read or drawn.
 	for _, t := range []*qtcore.QTimer{w.cpu.timer, w.memory.timer, w.network.timer, w.processes.timer, w.frames} {
 		t.Stop()
@@ -228,11 +251,69 @@ func (w *Window) Start() {
 	w.sampleMemory()
 	w.sampleNetwork()
 	w.sampleProcesses()
-	for _, t := range []*qtcore.QTimer{w.cpu.timer, w.memory.timer, w.network.timer, w.processes.timer} {
+	w.started = true
+	for _, t := range []*qtcore.QTimer{w.cpu.timer, w.memory.timer, w.network.timer} {
 		t.Start()
 	}
-	w.frames.SetInterval(w.frameInterval())
-	w.frames.Start()
+	w.syncVisibility()
+}
+
+// resourcesVisible says whether the Resources tab is shown to the user.
+func (w *Window) resourcesVisible() bool {
+	return w.tabs != nil && !w.IsMinimized() && w.tabs.CurrentIndex() == tabResources
+}
+
+// processesVisible says whether the Processes tab is shown to the user.
+func (w *Window) processesVisible() bool {
+	return w.tabs != nil && !w.IsMinimized() && w.tabs.CurrentIndex() == tabProcesses
+}
+
+// syncVisibility runs only the timers and UI updates of the tab the user is
+// looking at, stopping both graph animation and process polling while hidden
+// or minimized, and showing any readings that arrived while away.
+func (w *Window) syncVisibility() {
+	if w.closed || w.tabs == nil {
+		return
+	}
+	resources, procs := w.resourcesVisible(), w.processesVisible()
+	if resources {
+		w.cpu.flush(w.showCPU)
+		w.memory.flush(w.showMemory)
+		w.network.flush(w.showNetwork)
+	}
+	if procs {
+		w.processes.flush(w.showProcesses)
+	}
+	if !w.started {
+		return
+	}
+	if resources {
+		w.syncFrameInterval()
+		if !w.frames.IsActive() {
+			w.frames.Start()
+		}
+	} else if w.frames.IsActive() {
+		w.frames.Stop()
+	}
+	if procs {
+		if !w.processes.timer.IsActive() {
+			w.processes.timer.Start()
+			background(w, &w.processes.section, w.source.Processes, w.takeProcesses)
+		}
+	} else if w.processes.timer.IsActive() {
+		w.processes.timer.Stop()
+	}
+}
+
+// syncFrameInterval sets the animation timer to match the fastest graph's
+// pixel step.
+func (w *Window) syncFrameInterval() {
+	if w.frames == nil {
+		return
+	}
+	if ms := w.frameInterval(); w.frames.Interval() != ms {
+		w.frames.SetInterval(ms)
+	}
 }
 
 // Activate shows the window, raised and given the focus, as when the program is
@@ -290,12 +371,9 @@ func (w *Window) frameInterval() int {
 // animate moves the graphs on to now, each drawn again if it is shown and its
 // lines have moved by a pixel. Their lines hold their newest values to now
 // until the next reading puts them right. Nothing is drawn while the window
-// is minimized.
+// is minimized or the Resources tab is hidden.
 func (w *Window) animate() {
-	if ms := w.frameInterval(); w.frames.Interval() != ms {
-		w.frames.SetInterval(ms)
-	}
-	if w.IsMinimized() {
+	if !w.resourcesVisible() {
 		return
 	}
 	now := w.now()
@@ -323,7 +401,9 @@ func (w *Window) makeMenus() {
 
 // setShortcut gives the action the shortcut.
 func setShortcut(action *qtgui.QAction, keys string) {
-	action.SetShortcut(qtgui.NewQKeySequenceWithKey(keys))
+	seq := qtgui.NewQKeySequenceWithKey(keys)
+	defer seq.Delete()
+	action.SetShortcut(seq)
 }
 
 // newSection makes the part of the window with the heading.
@@ -358,6 +438,7 @@ func (s *section) report(err error) {
 func (w *Window) makeCPU() {
 	w.cpu.section = newSection("CPU")
 	w.cpu.graph = newGraph()
+	w.cpu.graph.onResize = w.syncFrameInterval
 	w.cpu.legend = newLegend(false)
 	w.cpu.total = newLegend(false)
 	w.cpu.layout.AddWidgetFull(w.cpu.graph, 1, 0)
@@ -369,6 +450,7 @@ func (w *Window) makeCPU() {
 func (w *Window) makeMemory() {
 	w.memory.section = newSection("Memory and Swap")
 	w.memory.graph = newGraph()
+	w.memory.graph.onResize = w.syncFrameInterval
 	w.memory.legend = newLegend(true)
 	w.memory.layout.AddWidgetFull(w.memory.graph, 1, 0)
 	w.memory.layout.AddWidget(w.memory.legend)
@@ -382,8 +464,10 @@ func (w *Window) makeNetwork() {
 	w.network.adapters = map[string]*adapter{}
 	w.network.received = newGraph()
 	w.network.received.title = "Download"
+	w.network.received.onResize = w.syncFrameInterval
 	w.network.sent = newGraph()
 	w.network.sent.title = "Upload"
+	w.network.sent.onResize = w.syncFrameInterval
 	w.network.legend = newLegend(true)
 
 	graphs := qtwidgets.NewQHBoxLayout(nil)
@@ -439,7 +523,7 @@ func (w *Window) takeCPU(c stats.CPU, err error) {
 		}
 		w.cpu.cores[i].Record(now, s, 0, busy)
 	}
-	w.showCPU()
+	w.cpu.update(w.resourcesVisible(), w.showCPU)
 }
 
 // showCPU draws the graph and legend of the processors, as the settings
@@ -457,8 +541,9 @@ func (w *Window) showCPU() {
 	} else {
 		for i := range w.cpu.cores {
 			s := &w.cpu.cores[i]
-			lines = append(lines, line{colours.Core(i), s.Points(), true})
-			entries = append(entries, entry{colours.Core(i), fmt.Sprintf("CPU%d", i+1), w.cpuPercent(s), w.colourSetter(func(c *settings.Colours, colour string) {
+			colour := colours.Core(i)
+			lines = append(lines, line{colour, s.Points(), true})
+			entries = append(entries, entry{colour, fmt.Sprintf("CPU%d", i+1), w.cpuPercent(s), w.colourSetter(func(c *settings.Colours, colour string) {
 				// A core set to its default is not kept as a choice, as
 				// the settings dialog has it.
 				if colour == settings.DefaultCore(i) {
@@ -469,8 +554,11 @@ func (w *Window) showCPU() {
 		}
 	}
 	w.cpu.graph.show(w.now(), span(w.config.Intervals.CPU), 100, chart.PercentLabels(), lines, colours.Grid)
-	w.cpu.legend.SetVisible(!total)
-	w.cpu.total.SetVisible(total)
+	if w.cpu.shownMode != w.config.CPUMode {
+		w.cpu.shownMode = w.config.CPUMode
+		w.cpu.legend.SetVisible(!total)
+		w.cpu.total.SetVisible(total)
+	}
 	if total {
 		w.cpu.total.show(entries)
 	} else {
@@ -505,7 +593,7 @@ func (w *Window) takeMemory(m stats.Memory, err error) {
 	s := span(w.config.Intervals.Memory)
 	w.memory.memory.Record(now, s, float64(m.Used), float64(m.Used))
 	w.memory.swap.Record(now, s, float64(m.SwapUsed), float64(m.SwapUsed))
-	w.showMemory()
+	w.memory.update(w.resourcesVisible(), w.showMemory)
 }
 
 // percent returns the percentage of the whole that the part is, or 0 if
@@ -638,7 +726,7 @@ func (w *Window) takeNetwork(counters map[string]stats.NetCounters, err error) {
 		w.saveConfig()
 	}
 	w.colourAdapters()
-	w.showNetwork()
+	w.network.update(w.resourcesVisible(), w.showNetwork)
 }
 
 // colourAdapters gives each adapter the settings keep no colour for one for
@@ -763,10 +851,14 @@ func (w *Window) applySettings(s settings.Settings) {
 		}
 	}
 	w.colourAdapters()
-	w.showCPU()
-	w.showMemory()
-	w.showNetwork()
-	w.showProcesses()
+	resources := w.resourcesVisible()
+	w.cpu.update(resources, w.showCPU)
+	w.memory.update(resources, w.showMemory)
+	w.network.update(resources, w.showNetwork)
+	if resources {
+		w.syncFrameInterval()
+	}
+	w.processes.update(!w.started || w.processesVisible(), w.showProcesses)
 	w.saveSettings()
 }
 
@@ -789,6 +881,7 @@ func (w *Window) saveConfig() {
 // appIcon returns the icon of the program.
 func appIcon() *qtgui.QIcon {
 	pixmap := qtgui.NewQPixmap()
+	defer pixmap.Delete()
 	pixmap.LoadFromData(appicon.PNG)
 	// The icon keeps a copy of the picture.
 	return qtgui.NewQIconWithPixmap(pixmap)

@@ -483,10 +483,12 @@ func addItem(box *qtwidgets.QComboBox, label, data string) {
 func selectData(box *qtwidgets.QComboBox, data string) {
 	for i := range box.Count() {
 		v := box.ItemData(i)
-		if v.ToString() == data {
-			box.SetCurrentIndex(i)
-		}
+		match := v.ToString() == data
 		v.Delete()
+		if match {
+			box.SetCurrentIndex(i)
+			return
+		}
 	}
 }
 

@@ -30,10 +30,11 @@ TEST_TIMEOUT := 5m
 test:
 	go test -timeout $(TEST_TIMEOUT) ./...
 
-# Times what the window does over and over as it runs: a frame of the
-# graphs, a reading, a refresh of the processes and the whole window drawn.
+# Times what the program does over and over as it runs: reading /proc and
+# /sys, looking up colours, a frame of the graphs, a reading, a refresh of
+# the processes and the whole window drawn.
 bench:
-	go test -run '^$$' -bench . -benchmem -count 5 -timeout $(TEST_TIMEOUT) ./internal/ui/
+	go test -run '^$$' -bench . -benchmem -count 5 -timeout $(TEST_TIMEOUT) ./...
 
 vet:
 	go vet ./...

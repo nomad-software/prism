@@ -45,10 +45,14 @@ type graph struct {
 	drawn time.Time
 	// background is the grid, filled, with its labels and title, as last
 	// drawn, which is drawn from until what it shows, look, changes; plot
-	// is where the grid is in it.
+	// is where the grid is in it. bgDirty says something that can affect
+	// look has changed, so paintWith skips querying Qt fonts and palettes
+	// on every animation frame.
 	background *qtgui.QPixmap
 	look       look
 	plot       chart.Rect
+	plotUpdate qtcore.QRect
+	bgDirty    bool
 	// layer is the lines, stroked on a clear pixmap as they were at the time
 	// curvesAt, to the scale of curvesTop, which is drawn from, moved along,
 	// as stroking them is nearly all the time drawing a graph takes. A reading
@@ -59,6 +63,12 @@ type graph struct {
 	curvesAt  time.Time
 	curvesTop float64
 	stale     bool
+	// pixelStep is the cached time for lines to move by one device pixel,
+	// updated on resize, DPI change or span change.
+	pixelStep time.Duration
+	// onResize, where set, is called when the graph's size changes, so the
+	// animation timer matches its new pixel step.
+	onResize func()
 }
 
 // look is what the background of a graph shows: its size, the scale of its
@@ -96,7 +106,7 @@ func (c *curve) note(l line, placed []chart.XY) {
 
 // newGraph returns an empty graph.
 func newGraph() *graph {
-	g := &graph{span: history.MinSpan, top: 100, labels: chart.PercentLabels()}
+	g := &graph{span: history.MinSpan, top: 100, labels: chart.PercentLabels(), bgDirty: true}
 	qtwidgets.NewQWidgetWith(g, nil)
 	g.SetMinimumHeight(110)
 	g.SetSizePolicy(qtwidgets.NewQSizePolicyWithPolicy(qtwidgets.QSizePolicyExpanding, qtwidgets.QSizePolicyExpanding))
@@ -108,12 +118,48 @@ func (g *graph) PaintEvent(*qtgui.QPaintEvent) {
 	g.paint()
 }
 
+// ResizeEvent marks the cached background stale and updates the animation
+// cadence when the graph's size changes.
+func (g *graph) ResizeEvent(event *qtgui.QResizeEvent) {
+	g.Super().ResizeEvent(event)
+	g.bgDirty = true
+	g.updatePixelTime()
+	if g.onResize != nil {
+		g.onResize()
+	}
+}
+
+// ChangeEvent marks the cached background stale when the font, palette,
+// style or display scaling changes.
+func (g *graph) ChangeEvent(event *qtcore.QEvent) {
+	g.Super().ChangeEvent(event)
+	switch event.Type() {
+	case qtcore.QEventFontChange, qtcore.QEventApplicationFontChange,
+		qtcore.QEventPaletteChange, qtcore.QEventApplicationPaletteChange,
+		qtcore.QEventStyleChange, qtcore.QEventThemeChange:
+		g.bgDirty = true
+	case qtcore.QEventDevicePixelRatioChange:
+		g.bgDirty = true
+		g.updatePixelTime()
+		if g.onResize != nil {
+			g.onResize()
+		}
+	}
+}
+
 // show has the graph draw the lines, as they are at the time, up to the top
 // with the labels.
 func (g *graph) show(now time.Time, span time.Duration, top float64, labels []string, lines []line, grid string) {
+	if span != g.span || grid != g.grid || !slices.Equal(labels, g.labels) {
+		g.bgDirty = true
+	}
+	spanChanged := span != g.span
 	g.now, g.span, g.top, g.labels, g.lines, g.grid = now, span, top, labels, lines, grid
+	if spanChanged {
+		g.updatePixelTime()
+	}
 	g.stale = true
-	g.Update()
+	g.schedulePaint()
 }
 
 // advance moves the right edge of the graph on to the time, so that its
@@ -123,16 +169,48 @@ func (g *graph) show(now time.Time, span time.Duration, top float64, labels []st
 func (g *graph) advance(now time.Time) {
 	g.now = now
 	if g.IsVisible() && now.Sub(g.drawn) >= g.pixelTime() {
+		g.schedulePaint()
+	}
+}
+
+// schedulePaint asks Qt to repaint only the plot area when the cached
+// background is clean, or the whole widget otherwise.
+func (g *graph) schedulePaint() {
+	if g.background != nil && !g.bgDirty {
+		g.UpdateRect(g.plotUpdate)
+	} else {
 		g.Update()
 	}
+}
+
+// plotUpdateRect returns the integer bounding rectangle of the plot area,
+// padded by a pixel for antialiased edges.
+func plotUpdateRect(r chart.Rect) qtcore.QRect {
+	x := int(math.Floor(r.X))
+	y := int(math.Floor(r.Y))
+	right := int(math.Ceil(r.X + r.W))
+	bottom := int(math.Ceil(r.Y + r.H))
+	return qtcore.QRect{X: x, Y: y, Width: right - x + 1, Height: bottom - y + 1}
+}
+
+// updatePixelTime recomputes the cached pixel step from the graph's width,
+// device pixel ratio and span.
+func (g *graph) updatePixelTime() {
+	if g.span <= 0 {
+		return
+	}
+	pixels := float64(g.Width()) * g.AsQPaintDevice().DevicePixelRatioF()
+	g.pixelStep = time.Duration(float64(g.span) / max(pixels, 1))
 }
 
 // pixelTime returns how long the lines of the graph take to move along by a
 // pixel of the screen, as near as the width of the graph, which is a little
 // more than that of its grid, says.
 func (g *graph) pixelTime() time.Duration {
-	pixels := float64(g.Width()) * g.AsQPaintDevice().DevicePixelRatioF()
-	return time.Duration(float64(g.span) / max(pixels, 1))
+	if g.pixelStep <= 0 {
+		g.updatePixelTime()
+	}
+	return g.pixelStep
 }
 
 // forgetCurves lets the curves made of the lines go, for them and the layer
@@ -190,19 +268,22 @@ func (g *graph) paint() {
 
 // paintWith draws the graph with the painter, as paint has it.
 func (g *graph) paintWith(p *qtgui.QPainter) {
-	font := smallFont(g.QWidget)
-	defer font.Delete()
-	palette := g.Palette()
-	defer palette.Delete()
-	base := palette.Color(qtgui.QPaletteBase)
-	text := palette.Color(qtgui.QPaletteWindowText)
-	want := look{
-		width: g.Width(), height: g.Height(), ratio: g.AsQPaintDevice().DevicePixelRatioF(),
-		span: g.span, labels: strings.Join(g.labels, "\n"), title: g.title,
-		grid: g.grid, font: font.Key(), base: base, text: text,
-	}
-	if g.background == nil || want != g.look {
-		g.drawBackground(want, font, base, text)
+	if g.background == nil || g.bgDirty {
+		font := smallFont(g.QWidget)
+		palette := g.Palette()
+		base := palette.Color(qtgui.QPaletteBase)
+		text := palette.Color(qtgui.QPaletteWindowText)
+		want := look{
+			width: g.Width(), height: g.Height(), ratio: g.AsQPaintDevice().DevicePixelRatioF(),
+			span: g.span, labels: strings.Join(g.labels, "\n"), title: g.title,
+			grid: g.grid, font: font.Key(), base: base, text: text,
+		}
+		if g.background == nil || want != g.look {
+			g.drawBackground(want, font, base, text)
+		}
+		palette.Delete()
+		font.Delete()
+		g.bgDirty = false
 	}
 	p.DrawPixmap(qtcore.QPoint{}, g.background)
 
@@ -213,7 +294,6 @@ func (g *graph) paintWith(p *qtgui.QPainter) {
 		g.updateCurves(r)
 	}
 	g.stale = false
-	p.SetRenderHint(qtgui.QPainterAntialiasing)
 	p.SetClipRectF(rectF(r.X, r.Y, r.W, r.H))
 	g.drawLines(p, r)
 	g.drawn = g.now
@@ -255,6 +335,7 @@ func (g *graph) drawBackground(l look, font *qtgui.QFont, base, text qtgui.QColo
 	defer fm.Delete()
 	r := plotRect(l.width, l.height, g.labels, fm)
 	g.plot = r
+	g.plotUpdate = plotUpdateRect(r)
 	qtgui.PaintOn(g.background, func(p *qtgui.QPainter) {
 		g.paintBackground(p, r, fm, font, base, text)
 	})
@@ -366,7 +447,13 @@ func (g *graph) newSince() (from time.Time, fresh, same bool) {
 		if l.colour != c.colour {
 			return from, false, false
 		}
-		reached := slices.Index(l.points, c.newest)
+		reached := -1
+		for j := len(l.points) - 1; j >= 0; j-- {
+			if l.points[j] == c.newest {
+				reached = j
+				break
+			}
+		}
 		switch {
 		case c.newest.T.IsZero() && len(l.points) > 0, !c.newest.T.IsZero() && reached < 0:
 			return from, false, false
@@ -414,11 +501,11 @@ func (g *graph) extendCurves(r chart.Rect, from time.Time, fresh bool) bool {
 		g.layer.Scroll(-shift, 0, qtcore.QRect{Width: g.layer.Width(), Height: g.layer.Height()})
 		g.curvesAt = g.curvesAt.Add(time.Duration(float64(shift) / across * float64(time.Second)))
 	}
-	place := func(points []history.Point) []chart.XY {
-		return chart.Place(points, g.curvesAt, g.span, g.top, r)
-	}
-	start := math.Floor(place([]history.Point{{T: from}})[0].X*ratio) / ratio
+	spanSecs := g.span.Seconds()
+	startX := r.X + r.W - g.curvesAt.Sub(from).Seconds()/spanSecs*r.W
+	start := math.Floor(startX*ratio) / ratio
 	rest := rectF(start, 0, float64(g.look.width)-start, float64(g.look.height))
+	marginX := start - strokeMargin
 
 	paintLayer(g.layer, func(p *qtgui.QPainter) {
 		p.SetCompositionMode(qtgui.QPainterCompositionMode_Clear)
@@ -426,15 +513,18 @@ func (g *graph) extendCurves(r chart.Rect, from time.Time, fresh bool) bool {
 		p.SetCompositionMode(qtgui.QPainterCompositionMode_SourceOver)
 		p.SetClipRectF(rest)
 		for i, l := range g.lines {
-			placed := place(l.points)
-			g.curves[i].note(l, placed)
 			first := 0
-			for j, at := range placed {
-				if at.X <= start-strokeMargin {
+			for j := len(l.points) - 1; j >= 0; j-- {
+				x := r.X + r.W - g.curvesAt.Sub(l.points[j].T).Seconds()/spanSecs*r.W
+				if x <= marginX {
 					first = j
+					break
 				}
 			}
-			strokeLine(p, g.curves[i].pen, placed[first:])
+			tail := l.points[first:]
+			placed := chart.Place(tail, g.curvesAt, g.span, g.top, r)
+			g.curves[i].note(line{colour: l.colour, points: tail, hold: l.hold}, placed)
+			strokeLine(p, g.curves[i].pen, placed)
 		}
 	})
 	return true
@@ -450,6 +540,7 @@ func (g *graph) drawLines(p *qtgui.QPainter, r chart.Rect) {
 	p.Translate(dx, 0)
 	p.DrawPixmap(qtcore.QPoint{}, g.layer)
 	p.Translate(-dx, 0)
+	p.SetRenderHint(qtgui.QPainterAntialiasing)
 	for _, c := range g.curves {
 		if c.hold && g.now.After(c.newest.T) {
 			p.SetPen(c.pen)

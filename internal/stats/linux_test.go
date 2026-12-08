@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"cmp"
 	"errors"
 	"os"
 	"path/filepath"
@@ -310,7 +311,7 @@ func TestParseProcessStat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (Process{Name: "a (b) c", PPID: 1, CPU: 3 * time.Second, Start: 98765}); p != want {
+	if want := (Process{Name: "a (b) c", PPID: 1, CPU: 3 * time.Second, Start: 98765, Memory: 200}); p != want {
 		t.Errorf("parseProcessStat = %+v, want %+v", p, want)
 	}
 	// A thread of the kernel has PF_KTHREAD among its flags.
@@ -349,46 +350,58 @@ func TestFullName(t *testing.T) {
 	}
 }
 
-func TestParseStatm(t *testing.T) {
-	if n, err := parseStatm([]byte("5000 1200 300 1 0 800 0\n")); err != nil || n != 1200 {
-		t.Errorf("parseStatm = %d, %v", n, err)
+func TestLinuxNetworkProcNetDev(t *testing.T) {
+	netdev := `Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:     100       1    0    0    0     0          0         0      200       2    0    0    0     0       0          0
+  eth0: 123456789    10    0    0    0     0          0         0   987654       8    0    0    0     0       0          0
+`
+	root := writeFiles(t, map[string]string{
+		"proc/net/dev": netdev,
+	})
+	class := filepath.Join(root, "sys", "class", "net")
+	if err := os.MkdirAll(class, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	for _, bad := range []string{"", "5000", "5000 x"} {
-		if _, err := parseStatm([]byte(bad)); err == nil {
-			t.Errorf("parseStatm(%q) succeeded", bad)
-		}
+	if err := os.Symlink("../../devices/virtual/net/lo", filepath.Join(class, "lo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../devices/pci0000:00/0000:00:1f.6/net/eth0", filepath.Join(class, "eth0")); err != nil {
+		t.Fatal(err)
+	}
+	n, err := Linux{Root: root}.Network()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]NetCounters{
+		"lo":   {Received: 100, Sent: 200, Virtual: true},
+		"eth0": {Received: 123456789, Sent: 987654},
+	}
+	if !reflect.DeepEqual(n, want) {
+		t.Errorf("Network = %+v, want %+v", n, want)
 	}
 }
 
 func TestLinuxProcesses(t *testing.T) {
-	const fields = " S 1 1 1 0 -1 0 0 0 0 0 150 50 0 0 20 0 1 0 777 0 0\n"
+	const fields = " S 1 1 1 0 -1 0 0 0 0 0 150 50 0 0 20 0 1 0 777 0 10\n"
 	root := writeFiles(t, map[string]string{
 		"proc/1/stat":       "1 (init)" + fields,
-		"proc/1/statm":      "100 10 0 0 0 0 0\n",
-		"proc/6/stat":       "6 (bad statm)" + fields,
-		"proc/6/statm":      "100\n",
-		"proc/2/stat":       "2 (no statm)" + fields,
 		"proc/3/stat":       "3 (broken) S\n",
-		"proc/3/statm":      "100 10 0 0 0 0 0\n",
 		"proc/self/stat":    "1 (init)" + fields,
-		"proc/self/statm":   "100 10 0 0 0 0 0\n",
 		"proc/meminfo":      meminfo,
 		"proc/0/stat":       "0 (zero)" + fields,
-		"proc/0/statm":      "100 10 0 0 0 0 0\n",
 		"proc/-4/stat":      "-4 (negative)" + fields,
-		"proc/-4/statm":     "100 10 0 0 0 0 0\n",
 		"proc/10/somewhere": "",
 		"proc/8/stat":       "8 (polkit-kde-auth)" + fields,
-		"proc/8/statm":      "100 10 0 0 0 0 0\n",
 		"proc/8/cmdline":    "/usr/lib/polkit-kde-authentication-agent-1\x00",
 		"proc/9/stat":       "9 (no-cmdline-file)" + fields,
-		"proc/9/statm":      "100 10 0 0 0 0 0\n",
 	})
 	l := Linux{Root: root}
 	got, err := l.Processes()
 	if err != nil {
 		t.Fatal(err)
 	}
+	slices.SortFunc(got, func(a, b Process) int { return cmp.Compare(a.PID, b.PID) })
 	memory := 10 * uint64(os.Getpagesize())
 	// Each runs as the owner of its folder, who here is whoever runs the
 	// tests.
@@ -437,6 +450,40 @@ func TestSignalSelf(t *testing.T) {
 	}
 	if err := New().Signal(self, 0); err != nil {
 		t.Errorf("Signal = %v", err)
+	}
+}
+
+// BenchmarkCPU times reading /proc/stat of the system the tests run on.
+func BenchmarkCPU(b *testing.B) {
+	source := New()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := source.CPU(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkMemory times reading /proc/meminfo of the system the tests run on.
+func BenchmarkMemory(b *testing.B) {
+	source := New()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := source.Memory(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkNetwork times reading the network adapters of the system the tests
+// run on.
+func BenchmarkNetwork(b *testing.B) {
+	source := New()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := source.Network(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

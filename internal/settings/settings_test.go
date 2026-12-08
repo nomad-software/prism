@@ -708,3 +708,14 @@ func TestUnusedAdapter(t *testing.T) {
 		t.Errorf("%q is not a colour", colour)
 	}
 }
+
+// BenchmarkDefaultCore times looking up the default colours of 16 processors,
+// as each CPU reading does.
+func BenchmarkDefaultCore(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := range 16 {
+			_ = DefaultCore(i)
+		}
+	}
+}

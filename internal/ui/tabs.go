@@ -59,11 +59,13 @@ func (w *Window) makeTabs(resources, processes *qtwidgets.QWidget) {
 		if index == tabProcesses {
 			w.processes.search.SetFocus()
 		}
+		w.syncVisibility()
 	})
 	w.drawIcons()
 	for i := range tabCount {
 		key := qtgui.NewQKeySequenceWithKey(fmt.Sprintf("Ctrl+%d", i+1))
 		shortcut := qtgui.NewQShortcutWithKeySequence(key, w)
+		key.Delete()
 		shortcut.OnActivated(func() { w.tabs.SetCurrentIndex(i) })
 		w.tabKeys = append(w.tabKeys, shortcut)
 	}
@@ -79,6 +81,8 @@ func (w *Window) ChangeEvent(event *qtcore.QEvent) {
 	switch event.Type() {
 	case qtcore.QEventPaletteChange, qtcore.QEventApplicationPaletteChange, qtcore.QEventStyleChange:
 		w.drawIcons()
+	case qtcore.QEventWindowStateChange:
+		w.syncVisibility()
 	}
 }
 
@@ -88,10 +92,14 @@ func (w *Window) ChangeEvent(event *qtcore.QEvent) {
 func (w *Window) drawIcons() {
 	// The application's palette is the theme's at once; when the window
 	// hears of a change, the tabs can still have the palette before it.
-	text := qtgui.QGuiApplicationPalette().Color(qtgui.QPaletteWindowText)
+	palette := qtgui.QGuiApplicationPalette()
+	defer palette.Delete()
+	text := palette.Color(qtgui.QPaletteWindowText)
 	ratio := w.AsQPaintDevice().DevicePixelRatioF()
 	for i, draw := range [tabCount]func(*qtgui.QPainter){drawResourcesIcon, drawProcessesIcon} {
-		w.tabs.SetTabIcon(i, paintedIcon(text, ratio, draw))
+		icon := paintedIcon(text, ratio, draw)
+		w.tabs.SetTabIcon(i, icon)
+		icon.Delete()
 	}
 	w.processes.view.drawIcons(text, ratio)
 }
